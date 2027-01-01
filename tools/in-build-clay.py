@@ -152,6 +152,9 @@ try:
 
   # Finally, run clay!
   clay_self = os.path.relpath(os.environ.get("CLAY_SELF_IN_BUILD"))
+  if sys.platform == "win32":
+    # CreateProcess does not find a relative path written with forward slashes.
+    clay_self = os.path.abspath(clay_self)
   clay_debug_self = os.environ.get("CLAY_DEBUG_SELF_WRAPPER")
   if clay_debug_self and "gdb" in clay_debug_self and shutil.which("gdb"):
     cmd = [clay_debug_self,"--return-child-result","--batch","-x",f"{os.path.relpath(os.environ['CLAY_GLOBAL_SOURCE_ROOT'])}/tools/debug-in-build-clay.py","--args", clay_self] + sys.argv[1:]
