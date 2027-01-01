@@ -50,6 +50,7 @@ struct _ClayStoreEntry
   gchar    *author;
   gchar    *icon_name;
   gchar    *download_url;
+  gchar    *sha256;       /* lowercase hex; set whenever download_url is */
   gchar    *local_gex_path;
   gchar    *menu_hint;
   gdouble   rating;

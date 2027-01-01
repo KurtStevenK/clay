@@ -343,6 +343,9 @@ app_run (const gchar         *full_prog_name,
 
   gegl_exit ();
 
+  /* Everything is saved and the application ID is released. */
+  clay_restart_spawn_if_pending ();
+
   return retval;
 }
 

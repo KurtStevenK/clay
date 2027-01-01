@@ -86,6 +86,10 @@ struct _ClayExtensionManagerPrivate
   /* App Store catalog */
   GList      *store_catalog;
   gchar      *store_url;
+  /* Extension ID -> SHA-256 of its download, from the catalog shipped with
+   * Clay. A catalog fetched from the network cannot add or change these.
+   */
+  GHashTable *store_pins;
 
   /* Metadata properties */
   GList      *brush_paths;
@@ -134,7 +138,10 @@ static void     clay_extension_manager_extension_running   (ClayExtension       
 
 static void     clay_extension_manager_load_store_file     (ClayExtensionManager *manager,
                                                             GFile                *file);
+static gboolean clay_store_id_is_valid                     (const gchar          *id);
+static gboolean clay_store_sha256_is_valid                 (const gchar          *sha256);
 static void     clay_extension_manager_parse_store_json    (ClayExtensionManager *manager,
+                                                            gboolean              trusted,
                                                             const gchar          *json,
                                                             gsize                 length);
 static void     clay_extension_manager_fetch_store_ready   (GObject              *source,
@@ -244,6 +251,8 @@ clay_extension_manager_init (ClayExtensionManager *manager)
   manager->p = clay_extension_manager_get_instance_private (manager);
   manager->p->extensions     = NULL;
   manager->p->sys_extensions = NULL;
+  manager->p->store_pins     = g_hash_table_new_full (g_str_hash, g_str_equal,
+                                                      g_free, g_free);
 }
 
 static void
@@ -432,6 +441,7 @@ clay_extension_manager_finalize (GObject *object)
   g_list_free_full (manager->p->extensions, g_object_unref);
   g_list_free_full (manager->p->store_catalog, (GDestroyNotify) clay_store_entry_free);
   g_free (manager->p->store_url);
+  g_hash_table_unref (manager->p->store_pins);
   g_hash_table_unref (manager->p->running_extensions);
 
   for (iter = manager->p->uninstalled_extensions; iter; iter = iter->next)
@@ -933,6 +943,7 @@ clay_store_entry_free (ClayStoreEntry *entry)
   g_free (entry->author);
   g_free (entry->icon_name);
   g_free (entry->download_url);
+  g_free (entry->sha256);
   g_free (entry->local_gex_path);
   g_free (entry->menu_hint);
   g_free (entry);
@@ -1136,6 +1147,14 @@ clay_extension_manager_install_from_store (ClayExtensionManager *manager,
 
   g_return_val_if_fail (CLAY_IS_EXTENSION_MANAGER (manager), FALSE);
   g_return_val_if_fail (entry_id != NULL, FALSE);
+
+  /* The ID becomes a folder name below. */
+  if (! clay_store_id_is_valid (entry_id))
+    {
+      g_set_error (error, CLAY_EXTENSION_ERROR, CLAY_EXTENSION_FAILED,
+                   _("Unknown store item '%s'."), entry_id);
+      return FALSE;
+    }
 
   extension = clay_extension_manager_lookup (manager, entry_id);
   if (extension)
@@ -1455,8 +1474,51 @@ clay_store_json_get_string (JsonObject  *object,
   return g_strdup (json_object_get_string_member (object, key));
 }
 
+/* An ID is used as a folder name, so it must not be able to leave the
+ * extensions folder: letters, digits, '.', '_' and '-' only, no "..".
+ */
+static gboolean
+clay_store_id_is_valid (const gchar *id)
+{
+  const gchar *c;
+
+  if (! id || ! *id || *id == '.' || strlen (id) > 200 || strstr (id, ".."))
+    return FALSE;
+
+  for (c = id; *c; c++)
+    {
+      if (! g_ascii_isalnum (*c) && *c != '.' && *c != '_' && *c != '-')
+        return FALSE;
+    }
+
+  return TRUE;
+}
+
+static gboolean
+clay_store_sha256_is_valid (const gchar *sha256)
+{
+  const gchar *c;
+
+  if (! sha256 || strlen (sha256) != 64)
+    return FALSE;
+
+  for (c = sha256; *c; c++)
+    {
+      if (! g_ascii_isxdigit (*c))
+        return FALSE;
+    }
+
+  return TRUE;
+}
+
+/* @trusted is TRUE only for the catalog installed with Clay. A catalog from
+ * the network may change what the store shows, but it cannot move the
+ * registry, point at a local folder, or name a download whose SHA-256 the
+ * installed catalog does not already pin.
+ */
 static void
 clay_extension_manager_parse_store_json (ClayExtensionManager *manager,
+                                         gboolean              trusted,
                                          const gchar          *json,
                                          gsize                 length)
 {
@@ -1485,10 +1547,13 @@ clay_extension_manager_parse_store_json (ClayExtensionManager *manager,
 
   object = json_node_get_object (root);
 
-  if (json_object_has_member (object, "registry_url"))
+  if (trusted && json_object_has_member (object, "registry_url"))
     {
+      const gchar *url = json_object_get_string_member (object, "registry_url");
+
       g_free (manager->p->store_url);
-      manager->p->store_url = g_strdup (json_object_get_string_member (object, "registry_url"));
+      manager->p->store_url = (url && g_str_has_prefix (url, "https://")) ?
+                              g_strdup (url) : NULL;
     }
 
   if (! json_object_has_member (object, "extensions"))
@@ -1507,6 +1572,9 @@ clay_extension_manager_parse_store_json (ClayExtensionManager *manager,
   g_list_free_full (manager->p->store_catalog, (GDestroyNotify) clay_store_entry_free);
   manager->p->store_catalog = NULL;
 
+  if (trusted)
+    g_hash_table_remove_all (manager->p->store_pins);
+
   for (i = 0; i < json_array_get_length (array); i++)
     {
       JsonObject     *item = json_array_get_object_element (array, i);
@@ -1514,6 +1582,12 @@ clay_extension_manager_parse_store_json (ClayExtensionManager *manager,
 
       if (! item || ! json_object_has_member (item, "id"))
         continue;
+
+      if (! clay_store_id_is_valid (json_object_get_string_member (item, "id")))
+        {
+          g_printerr ("Clay store catalog: skipping item with an invalid ID.\n");
+          continue;
+        }
 
       entry = g_new0 (ClayStoreEntry, 1);
       entry->id             = clay_store_json_get_string (item, "id");
@@ -1528,7 +1602,45 @@ clay_extension_manager_parse_store_json (ClayExtensionManager *manager,
       entry->author         = clay_store_json_get_string (item, "author");
       entry->icon_name      = clay_store_json_get_string (item, "icon_name");
       entry->download_url   = clay_store_json_get_string (item, "download_url");
-      entry->local_gex_path = clay_store_json_get_string (item, "local_gex_path");
+      entry->sha256         = clay_store_json_get_string (item, "sha256");
+      if (trusted)
+        entry->local_gex_path = clay_store_json_get_string (item, "local_gex_path");
+
+      if (entry->sha256)
+        {
+          gchar *lower = g_ascii_strdown (entry->sha256, -1);
+
+          g_free (entry->sha256);
+          entry->sha256 = lower;
+        }
+
+      if (entry->download_url && *entry->download_url)
+        {
+          const gchar *pin = g_hash_table_lookup (manager->p->store_pins,
+                                                  entry->id);
+          gboolean     ok;
+
+          ok = (g_str_has_prefix (entry->download_url, "https://") &&
+                clay_store_sha256_is_valid (entry->sha256));
+
+          if (ok && ! trusted)
+            ok = (pin != NULL && strcmp (pin, entry->sha256) == 0);
+
+          if (ok && trusted)
+            {
+              g_hash_table_replace (manager->p->store_pins,
+                                    g_strdup (entry->id),
+                                    g_strdup (entry->sha256));
+            }
+          else if (! ok)
+            {
+              g_printerr ("Clay store catalog: ignoring the download of '%s': "
+                          "it needs an https:// URL and a SHA-256 that the "
+                          "catalog installed with Clay pins.\n", entry->id);
+              g_clear_pointer (&entry->download_url, g_free);
+              g_clear_pointer (&entry->sha256, g_free);
+            }
+        }
       entry->menu_hint      = clay_store_json_get_string (item, "menu_hint");
       entry->rating         = json_object_has_member (item, "rating") ?
                               json_object_get_double_member (item, "rating") : 0.0;
@@ -1554,7 +1666,7 @@ clay_extension_manager_load_store_file (ClayExtensionManager *manager,
 
   if (g_file_load_contents (file, NULL, &contents, &length, NULL, &error))
     {
-      clay_extension_manager_parse_store_json (manager, contents, length);
+      clay_extension_manager_parse_store_json (manager, TRUE, contents, length);
       g_free (contents);
     }
   else
@@ -1577,7 +1689,7 @@ clay_extension_manager_fetch_store_ready (GObject      *source,
   if (g_file_load_contents_finish (G_FILE (source), result,
                                    &contents, &length, NULL, &error))
     {
-      clay_extension_manager_parse_store_json (manager, contents, length);
+      clay_extension_manager_parse_store_json (manager, FALSE, contents, length);
       g_free (contents);
       g_signal_emit (manager, signals[STORE_UPDATED], 0);
     }

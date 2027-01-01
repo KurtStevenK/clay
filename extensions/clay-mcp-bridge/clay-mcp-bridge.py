@@ -9,9 +9,11 @@ from gi.repository import Gegl
 from gi.repository import GObject
 from gi.repository import GLib
 from gi.repository import Gio
+import hmac
 import json
 import os
 import random
+import secrets
 import sys
 import traceback
 import tempfile
@@ -19,10 +21,17 @@ import tempfile
 def _(message):
     return GLib.dgettext(None, message)
 
-DEFAULT_PORT = 9877
+# Same variable tools/clay-mcp/server.py reads, so both sides move together.
+try:
+    DEFAULT_PORT = int(os.environ.get("CLAY_MCP_PORT", "9877"))
+except ValueError:
+    DEFAULT_PORT = 9877
 _service = None
+_token = None
 _log_lines = []
 _CONFIG_BASENAME = "mcp-bridge.json"
+_TOKEN_BASENAME = "mcp-bridge.token"
+_READ_TIMEOUT_SECONDS = 10
 
 
 def _mcp_config_path():
@@ -31,6 +40,41 @@ def _mcp_config_path():
     else:
         base = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "clay")
     return os.path.join(base, _CONFIG_BASENAME)
+
+
+def _mcp_token_path():
+    return os.path.join(os.path.dirname(_mcp_config_path()), _TOKEN_BASENAME)
+
+
+def _load_or_create_token():
+    """Return the shared secret every request must carry.
+
+    The bridge can run arbitrary Python, so a caller has to prove it can read
+    a file in the user's own config folder. CLAY_MCP_TOKEN overrides the file.
+    """
+    env = os.environ.get("CLAY_MCP_TOKEN", "").strip()
+    if env:
+        return env
+    path = _mcp_token_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            token = fh.read().strip()
+        if len(token) >= 32:
+            return token
+    except OSError:
+        pass
+    token = secrets.token_hex(32)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(token)
+    return token
+
+
+def _token_matches(candidate):
+    if not isinstance(candidate, str) or not _token:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), _token.encode("utf-8"))
 
 
 def _read_mcp_config():
@@ -737,15 +781,23 @@ def read_line(connection):
 
 def on_incoming(service, connection, source):
     try:
+        # One silent client must not hold the bridge forever.
+        connection.get_socket().set_timeout(_READ_TIMEOUT_SECONDS)
         line = read_line(connection)
         if not line:
             connection.close(None)
             return False
         request = json.loads(line)
+        if not isinstance(request, dict):
+            raise ValueError("Request is not a JSON object")
         cmd = request.get("method") or request.get("command")
         params = request.get("params") or {}
         req_id = request.get("id")
         try:
+            if not _token_matches(request.get("token")):
+                raise PermissionError(
+                    "Missing or wrong token. Send the contents of %s as "
+                    "\"token\"." % _mcp_token_path())
             Clay.context_push()
             try:
                 result = handle_command(cmd, params)
@@ -769,11 +821,16 @@ def on_incoming(service, connection, source):
 
 
 def start_service(port):
-    global _service
+    global _service, _token
     if _service is not None:
         return port
+    _token = _load_or_create_token()
     service = Gio.SocketService.new()
-    service.add_inet_port(port, None)
+    # Loopback only: add_inet_port() would listen on every network interface.
+    address = Gio.InetSocketAddress.new(
+        Gio.InetAddress.new_loopback(Gio.SocketFamily.IPV4), port)
+    service.add_address(address, Gio.SocketType.STREAM,
+                        Gio.SocketProtocol.TCP, None)
     service.connect("incoming", on_incoming)
     service.start()
     _service = service

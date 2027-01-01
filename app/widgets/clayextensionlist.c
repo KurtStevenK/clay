@@ -58,6 +58,8 @@ struct _ClayExtensionListPrivate
   gchar                     *category;
 };
 
+static void clay_extension_list_dispose        (GObject           *object);
+static void clay_extension_list_finalize       (GObject           *object);
 static void clay_extension_list_set            (ClayExtensionList *list,
                                                 const GList       *extensions,
                                                 gboolean           is_system);
@@ -97,6 +99,11 @@ static guint signals[LAST_SIGNAL] = { 0, };
 static void
 clay_extension_list_class_init (ClayExtensionListClass *klass)
 {
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
+
+  object_class->dispose  = clay_extension_list_dispose;
+  object_class->finalize = clay_extension_list_finalize;
+
   signals[EXTENSION_ACTIVATED] =
     g_signal_new ("extension-activated",
                   G_TYPE_FROM_CLASS (klass),
@@ -137,6 +144,34 @@ clay_extension_list_init (ClayExtensionList *list)
                     G_CALLBACK (clay_extension_row_activated), NULL);
 }
 
+/* The manager lives as long as Clay does, the list only as long as its
+ * dialog: stop listening before the list goes away.
+ */
+static void
+clay_extension_list_dispose (GObject *object)
+{
+  ClayExtensionList *list = CLAY_EXTENSION_LIST (object);
+
+  if (list->p->manager)
+    {
+      g_signal_handlers_disconnect_by_data (list->p->manager, list);
+      g_clear_object (&list->p->manager);
+    }
+
+  G_OBJECT_CLASS (parent_class)->dispose (object);
+}
+
+static void
+clay_extension_list_finalize (GObject *object)
+{
+  ClayExtensionList *list = CLAY_EXTENSION_LIST (object);
+
+  g_free (list->p->search_terms);
+  g_free (list->p->category);
+
+  G_OBJECT_CLASS (parent_class)->finalize (object);
+}
+
 static void
 clay_extension_list_disable (GtkWidget *row,
                              gchar     *extension_id)
@@ -163,7 +198,7 @@ clay_extension_list_new (ClayExtensionManager *manager)
   g_return_val_if_fail (CLAY_IS_EXTENSION_MANAGER (manager), NULL);
 
   list = g_object_new (CLAY_TYPE_EXTENSION_LIST, NULL);
-  list->p->manager  = manager;
+  list->p->manager  = g_object_ref (manager);
 
   g_signal_connect (manager, "extension-installed",
                     G_CALLBACK (clay_extension_list_ext_installed),

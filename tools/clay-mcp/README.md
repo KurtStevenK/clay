@@ -9,7 +9,7 @@ Connect an AI agent (Cursor, Claude Desktop, …) to a running Clay window the s
    `powershell -ExecutionPolicy Bypass -File tools/clay-mcp/configure-windows-python.ps1`
    Start Clay with:
    `powershell -ExecutionPolicy Bypass -File tools/clay-mcp/start-clay.ps1`
-3. Open an image, then choose **Tools → AI Agent Bridge (MCP Server)…** and leave the dialog open. Clay listens on `127.0.0.1:9877`.
+3. Open an image, then choose **Tools → AI Agent Bridge (MCP Server)…** and leave the dialog open. Clay listens on `127.0.0.1:9877`. The bridge accepts loopback connections only and every request must carry a token: the bridge writes it to `mcp-bridge.token` in your Clay config folder (`%APPDATA%\Clay\3.36` on Windows, `~/.config/clay` elsewhere) and `server.py` reads it from there. Set `CLAY_MCP_TOKEN` on both sides to use your own.
 4. Point Cursor at this server. A workspace file is already at `.cursor/mcp.json`.
 
 Agent skill: `.cursor/skills/clay-mcp/SKILL.md`.
