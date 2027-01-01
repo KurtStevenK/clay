@@ -586,7 +586,27 @@ clay_real_restore (Clay               *clay,
   clay->restored = TRUE;
 }
 
+static void     clay_restart_spawn (void);
+
 static gboolean clay_restart_pending = FALSE;
+
+/**
+ * clay_restart_spawn_if_pending:
+ *
+ * Starts the new Clay process if clay_restart() asked for one. Call this
+ * as the very last thing before the process ends: earlier, the new instance
+ * would read configuration the old one is still writing, and could find the
+ * old one still registered under the application ID.
+ **/
+void
+clay_restart_spawn_if_pending (void)
+{
+  if (clay_restart_pending)
+    {
+      clay_restart_pending = FALSE;
+      clay_restart_spawn ();
+    }
+}
 
 static void
 clay_restart_spawn (void)
@@ -636,12 +656,6 @@ clay_real_exit (Clay     *clay,
 {
   if (clay->be_verbose)
     g_print ("EXIT: %s\n", G_STRFUNC);
-
-  if (clay_restart_pending)
-    {
-      clay_restart_pending = FALSE;
-      clay_restart_spawn ();
-    }
 
   clay_plug_in_manager_exit (clay->plug_in_manager);
   clay_extension_manager_exit (clay->extension_manager);

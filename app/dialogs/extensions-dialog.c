@@ -32,6 +32,7 @@
 #include "core/clay.h"
 #include "core/clayextensionmanager.h"
 #include "core/clayextension.h"
+#include "core/clayextension-error.h"
 
 #include "pdb/clayprocedure.h"
 #include "file-data/file-data-gex.h"
@@ -54,7 +55,24 @@ typedef struct
   ClayExtensionList *store_list;
   GtkWidget         *search_entry;
   gchar             *category;
+  GCancellable      *cancellable;  /* cancelled when the dialog goes away */
+  gboolean           downloading;
 } ExtensionsDialogData;
+
+typedef struct
+{
+  ExtensionsDialogData *data;      /* valid only while not cancelled */
+  GCancellable         *cancellable;
+  GFile                *tmp;
+  gchar                *entry_id;
+  gchar                *sha256;
+} StoreDownload;
+
+static void extensions_dialog_show_error          (GtkWidget            *widget,
+                                                   const GError         *error);
+static void extensions_dialog_download_ready      (GObject              *source,
+                                                   GAsyncResult         *result,
+                                                   gpointer              user_data);
 
 static void extensions_dialog_response            (GtkWidget            *widget,
                                                    gint                  response_id,
@@ -85,7 +103,8 @@ extensions_dialog_data_new (Clay *clay)
   ExtensionsDialogData *data = g_new0 (ExtensionsDialogData, 1);
 
   data->clay     = clay;
-  data->category = g_strdup ("all");
+  data->category    = g_strdup ("all");
+  data->cancellable = g_cancellable_new ();
   return data;
 }
 
@@ -94,6 +113,8 @@ extensions_dialog_data_free (gpointer ptr)
 {
   ExtensionsDialogData *data = ptr;
 
+  g_cancellable_cancel (data->cancellable);
+  g_object_unref (data->cancellable);
   g_free (data->category);
   g_free (data);
 }
@@ -456,46 +477,136 @@ extensions_dialog_install_requested (ClayExtensionList *list,
 
   entry = clay_extension_manager_find_store_entry (data->clay->extension_manager,
                                                    entry_id);
-  if (entry && entry->download_url && *entry->download_url)
+  /* The catalog parser only keeps a download that is https:// and whose
+   * SHA-256 is pinned by the catalog installed with Clay; check both again
+   * here. The copy runs in the background so the window stays usable; the
+   * checksum is compared in extensions_dialog_download_ready().
+   */
+  if (entry && entry->download_url && entry->sha256 &&
+      g_str_has_prefix (entry->download_url, "https://"))
     {
-      GFile  *remote = g_file_new_for_uri (entry->download_url);
-      gchar  *tmp_path;
-      GFile  *tmp;
-      gint    fd;
+      gchar *tmp_path = NULL;
+      gint   fd;
 
-      fd = g_file_open_tmp ("clay-store-XXXXXX.gex", &tmp_path, NULL);
+      /* Drop the "not available locally" error: the download replaces it. */
+      g_clear_error (&error);
+
+      if (data->downloading)
+        return;
+
+      fd = g_file_open_tmp ("clay-store-XXXXXX.gex", &tmp_path, &error);
       if (fd >= 0)
-        g_close (fd, NULL);
-      tmp = g_file_new_for_path (tmp_path);
-
-      if (g_file_copy (remote, tmp, G_FILE_COPY_OVERWRITE, NULL, NULL, NULL, &error))
         {
-          g_clear_error (&error);
-          if (! file_gex_install (data->clay, tmp, &error))
-            g_printerr ("Store install failed: %s\n", error ? error->message : "?");
-          else
-            clay_extension_list_show_store (data->store_list,
-                                            gtk_entry_get_text (GTK_ENTRY (data->search_entry)),
-                                            data->category);
+          StoreDownload *download = g_new0 (StoreDownload, 1);
+          GFile         *remote   = g_file_new_for_uri (entry->download_url);
+
+          g_close (fd, NULL);
+
+          download->data        = data;
+          download->cancellable = g_object_ref (data->cancellable);
+          download->tmp         = g_file_new_for_path (tmp_path);
+          download->entry_id    = g_strdup (entry_id);
+          download->sha256      = g_strdup (entry->sha256);
+
+          data->downloading = TRUE;
+
+          g_file_copy_async (remote, download->tmp, G_FILE_COPY_OVERWRITE,
+                             G_PRIORITY_DEFAULT, download->cancellable,
+                             NULL, NULL,
+                             extensions_dialog_download_ready, download);
+
+          g_object_unref (remote);
         }
 
-      g_object_unref (remote);
-      g_object_unref (tmp);
       g_free (tmp_path);
     }
 
   if (error)
     {
-      GtkWidget *toplevel = gtk_widget_get_toplevel (GTK_WIDGET (list));
-      GtkWidget *msg = gtk_message_dialog_new (GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL,
-                                               GTK_DIALOG_DESTROY_WITH_PARENT,
-                                               GTK_MESSAGE_INFO,
-                                               GTK_BUTTONS_OK,
-                                               "%s", error->message);
-      gtk_dialog_run (GTK_DIALOG (msg));
-      gtk_widget_destroy (msg);
+      extensions_dialog_show_error (GTK_WIDGET (list), error);
       g_error_free (error);
     }
+}
+
+static void
+extensions_dialog_show_error (GtkWidget    *widget,
+                              const GError *error)
+{
+  GtkWidget *toplevel = gtk_widget_get_toplevel (widget);
+  GtkWidget *msg;
+
+  msg = gtk_message_dialog_new (GTK_IS_WINDOW (toplevel) ? GTK_WINDOW (toplevel) : NULL,
+                                GTK_DIALOG_DESTROY_WITH_PARENT,
+                                GTK_MESSAGE_INFO,
+                                GTK_BUTTONS_OK,
+                                "%s", error->message);
+  gtk_dialog_run (GTK_DIALOG (msg));
+  gtk_widget_destroy (msg);
+}
+
+static void
+extensions_dialog_download_ready (GObject      *source,
+                                  GAsyncResult *result,
+                                  gpointer      user_data)
+{
+  StoreDownload *download = user_data;
+  GError        *error    = NULL;
+  gboolean       alive;
+
+  g_file_copy_finish (G_FILE (source), result, &error);
+
+  /* The dialog cancels this when it closes and its data is gone by then. */
+  alive = ! g_cancellable_is_cancelled (download->cancellable);
+
+  if (alive)
+    {
+      ExtensionsDialogData *data = download->data;
+
+      data->downloading = FALSE;
+
+      if (! error)
+        {
+          gchar *contents = NULL;
+          gsize  length   = 0;
+
+          if (g_file_load_contents (download->tmp, NULL, &contents, &length,
+                                    NULL, &error))
+            {
+              gchar *sum = g_compute_checksum_for_data (G_CHECKSUM_SHA256,
+                                                        (const guchar *) contents,
+                                                        length);
+
+              if (g_ascii_strcasecmp (sum, download->sha256) != 0)
+                {
+                  g_set_error (&error, CLAY_EXTENSION_ERROR,
+                               CLAY_EXTENSION_FAILED,
+                               _("The download of '%s' does not match its "
+                                 "expected checksum and was not installed."),
+                               download->entry_id);
+                }
+              else if (file_gex_install (data->clay, download->tmp, &error))
+                {
+                  clay_extension_list_show_store (data->store_list,
+                                                  gtk_entry_get_text (GTK_ENTRY (data->search_entry)),
+                                                  data->category);
+                }
+
+              g_free (sum);
+              g_free (contents);
+            }
+        }
+
+      if (error)
+        extensions_dialog_show_error (GTK_WIDGET (data->store_list), error);
+    }
+
+  g_clear_error (&error);
+  g_file_delete (download->tmp, NULL, NULL);
+  g_object_unref (download->tmp);
+  g_object_unref (download->cancellable);
+  g_free (download->entry_id);
+  g_free (download->sha256);
+  g_free (download);
 }
 
 static void

@@ -17,10 +17,36 @@ HOST = os.environ.get("CLAY_MCP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CLAY_MCP_PORT", "9877"))
 
 
+def _token_path() -> str:
+    # Must match _mcp_token_path() in extensions/clay-mcp-bridge/clay-mcp-bridge.py.
+    if sys.platform == "win32":
+        base = os.path.join(os.environ.get("APPDATA", ""), "Clay", "3.36")
+    else:
+        base = os.path.join(
+            os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "clay")
+    return os.path.join(base, "mcp-bridge.token")
+
+
+def _bridge_token() -> str:
+    """The bridge writes this secret when it starts; read it fresh on every call."""
+    env = os.environ.get("CLAY_MCP_TOKEN", "").strip()
+    if env:
+        return env
+    try:
+        with open(_token_path(), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError as exc:
+        raise RuntimeError(
+            "No Clay MCP bridge token at %s. Open Clay and start "
+            "Tools → AI Agent Bridge (MCP Server) once." % _token_path()
+        ) from exc
+
+
 def clay_call(method: str, params: dict[str, Any] | None = None) -> Any:
     payload = json.dumps({
         "jsonrpc": "2.0",
         "id": 1,
+        "token": _bridge_token(),
         "method": method,
         "params": params or {},
     }) + "\n"
