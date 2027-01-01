@@ -117,7 +117,6 @@ class AiBeautify (Clay.PlugIn):
         procedure.set_image_types("RGB*")
         procedure.set_sensitivity_mask(Clay.ProcedureSensitivityMask.DRAWABLE)
         procedure.set_attribution("ClayDesign", "ClayDesign", "2026")
-        procedure.add_menu_path('<Image>/Filters/Beautify')
         procedure.add_double_argument("strength", _("_Strength"),
                                       _("How strong the look should be"),
                                       0.1, 2.0, 1.0, GObject.ParamFlags.READWRITE)
@@ -140,6 +139,8 @@ class AiBeautify (Clay.PlugIn):
         procedure.add_string_argument("preset", _("Preset"), _("Beautify preset id"),
                                       preset, GObject.ParamFlags.READWRITE)
         procedure.set_menu_label(label)
+        # A menu path needs the label to exist first.
+        procedure.add_menu_path('<Image>/Filters/Beautify')
         procedure.set_documentation(docs, docs, name)
         return procedure
 
